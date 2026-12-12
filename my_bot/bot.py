@@ -19,26 +19,87 @@ Rules of the interface:
 Docs: https://python-chess.readthedocs.io
 """
 
-import random
 import time
-
 import chess
+
+VALUES = {chess.PAWN: 100, chess.KNIGHT: 320, chess.BISHOP: 330,
+          chess.ROOK: 500, chess.QUEEN: 900, chess.KING: 0}
+MATE = 100_000
+
+
+class OutOfTime(Exception):
+    pass
+
+
+_deadline = 0.0
+_nodes = 0
+
+
+def evaluate(board: chess.Board) -> int:
+    """Material balance from the point of view of the side to move."""
+    score = 0
+    for piece_type, value in VALUES.items():
+        score += value * (len(board.pieces(piece_type, board.turn))
+                          - len(board.pieces(piece_type, not board.turn)))
+    return score
+
+
+def negamax(board, depth, alpha, beta, ply):
+    global _nodes
+    _nodes += 1
+    if _nodes & 255 == 0 and time.perf_counter() > _deadline:
+        raise OutOfTime
+
+    # Variant-agnostic game-over handling: ask the board, don't hard-code rules.
+    outcome = board.outcome()
+    if outcome is not None:
+        if outcome.winner is None:
+            return 0
+        return MATE - ply if outcome.winner == board.turn else -MATE + ply
+
+    if depth == 0:
+        return evaluate(board)
+
+    best = -MATE
+    for move in board.legal_moves:
+        board.push(move)
+        score = -negamax(board, depth - 1, -beta, -alpha, ply + 1)
+        board.pop()
+        if score > best:
+            best = score
+        if best > alpha:
+            alpha = best
+        if alpha >= beta:
+            break  # opponent would never allow this line
+    return best
 
 
 def get_move(board: chess.Board, time_limit: float) -> chess.Move:
-    start = time.perf_counter()
-    deadline = start + time_limit * 0.8       # keep a safety margin
+    global _deadline, _nodes
+    _deadline = time.perf_counter() + time_limit * 0.7   # safety margin
+    _nodes = 0
 
     moves = list(board.legal_moves)
+    best_move = moves[0]            # always have a legal fallback
 
-    # TODO: replace this with your own evaluation + search.
-    # Tip: always keep a "best move so far", and return it if time runs out:
-    #
-    #     best = moves[0]
-    #     for move in moves:
-    #         if time.perf_counter() > deadline:
-    #             break
-    #         ... score the move, update best ...
-    #     return best
+    try:
+        for depth in range(1, 64):
+            alpha, beta = -MATE, MATE
+            depth_best, depth_score = None, -MATE - 1
+            for move in moves:
+                board.push(move)
+                score = -negamax(board, depth - 1, -beta, -alpha, 1)
+                board.pop()
+                if score > depth_score:
+                    depth_score, depth_best = score, move
+                alpha = max(alpha, score)
+            best_move = depth_best  # only reached if the depth finished
+            # search the best move first next iteration (free move ordering)
+            moves.remove(best_move)
+            moves.insert(0, best_move)
+            if depth_score >= MATE - 100:
+                break               # forced mate found
+    except OutOfTime:
+        pass  # unfinished depth is discarded; keep best_move from the last full one
 
-    return random.choice(moves)
+    return best_move
