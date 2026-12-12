@@ -15,12 +15,29 @@ One entry per technique: what we changed, what the numbers said, what went well,
 | 0 | Template bot (no search) | 0 – 4 | n/a | 0 | 0.002 s |
 | 1 | Negamax + alpha-beta + iterative deepening, material eval, stop at 70% of limit | 9 – 1, then 6 – 4 | 6 – 4 | 4 and 2 | 0.18 s |
 | 1b + 2 | Clock check every 32 nodes, stop at 60%, MVV-LVA move ordering | **19 – 1** | **15.5 – 4.5** | **0** | 0.15 s |
-| 3 | Quiescence search | to do | to do | | |
-| 4 | Piece-square tables + better eval | to do | to do | | |
+| 3 | Quiescence search | 18 – 2 | 13.5 – 6.5 | 1 (L2 game 1) | 0.15 s |
+| 4 | Piece-square tables, bishop pair, repetition awareness, 50% time cutoff | in progress | in progress | | |
 | 5 | Transposition table | to do | to do | | |
 | 6 | Variant stress tests | to do | to do | | |
 
 **Level 2 record at Step 1b+2:** 12 wins, 7 draws, 1 loss in 20 games, a score of 77.5%. By the standard Elo formula that is roughly +215 points over level 2. This is only a relative measure against one opponent and says nothing about absolute rating.
+
+---
+
+## Stockfish calibration (practice opponents, 10 games each)
+
+| Opponent | Bot version | Score | Notes |
+|---|---|---|---|
+| Stockfish 2800 | Step 1b+2 | 0 – 10 | |
+| Stockfish 2100 | Step 1b+2 | 0 – 10 | |
+| Stockfish 1500 | Step 1b+2 | 0 – 10 | One of the losses was our own timeout (game 9, ply 14, search max 0.259 s) |
+| Stockfish 1320 | Step 1b+2 | logged 4 – 6, **real 0 – 6** | The 4 "wins" were *Stockfish* timeouts (practice harness), so they are void |
+| Stockfish 1500 | Step 3 | 0 – 10 | |
+| Stockfish 1320 | Step 3 | 1.5 – 8.5 | First points against any Stockfish level (3 draws, 7 losses) |
+
+**Reading this:** 15% against Stockfish 1320 is about -300 Elo, so on the kit's scale the bot is somewhere around 1000. That is very rough: 10 games is tiny, and Stockfish's ratings are calibrated at longer time controls. The kit says secret house level 3 is about even with Stockfish 1500, so the bot is probably below level 3.
+
+**Harness note:** In the Step 1b+2 run against Stockfish 1320, the machine was clearly under load. Stockfish timed out four times and our own search showed max times of 0.29 s even though it aims to stop at 0.15 s. Do not read results from runs like that, and avoid running tests with other heavy apps open.
 
 ---
 
@@ -98,21 +115,48 @@ One entry per technique: what we changed, what the numbers said, what went well,
 
 ---
 
-## Step 3: Quiescence search (next)
+## Step 3: Quiescence search
 
 **Plan:** At depth 0, instead of returning the static evaluation, keep searching captures and promotions (and all moves when in check) until the position is quiet. A "stand pat" score lets the side to move decline further captures.
 
 **What we expect:** fewer blunders from the horizon effect, so fewer losses like #543. Search depth may drop slightly because each leaf now does more work.
 
-**To record after testing:** scores vs Level 1 and 2 (20 games each), timeouts, average thinking time, and whether the Level 2 loss rate falls.
+**Results (20 games each):**
+- vs Level 1: **18 – 2** (16 wins, 4 draws, 0 losses). Previous: 19 – 1.
+- vs Level 2: **13.5 – 6.5** (8 wins, 11 draws, 1 loss). Previous: 15.5 – 4.5.
+- vs Stockfish 1320: 1.5 – 8.5, vs Stockfish 1500: 0 – 10 (see calibration table).
+- Average thinking time about 0.15 s.
+
+**What went well:**
+- No tactical losses against either house bot in 40 games (the only loss was a timeout).
+- First draws ever against a Stockfish level (1320).
+
+**Problems:**
+1. **No clear gain against the house bots.** The scores are 1 to 2 points lower than before, but with 20 games the noise is about plus or minus 2 points, so this proves nothing in either direction. Quiescence fixes tactics, and the house bots were rarely beating us tactically.
+2. **More draws.** 15 of 40 games were drawn (9 of 40 before). That fits a flat material-only evaluation: the bot can see tactics but has no idea how to make progress.
+3. **One more timeout** (Level 2, game 1, ply 112). The reported max of 0.202 s excludes the move that timed out, so the real overrun is unknown. Possible causes: a machine stall, or search slowing down in long games (see issue 6 below).
+
+**Lessons:**
+- A fix for one weakness (tactics) does not show up in the score if a bigger weakness (evaluation) dominates.
+- Stockfish matches give a better yardstick than house-bot scores once we beat the house bots most of the time.
 
 ---
 
-## Step 4: Piece-square tables and richer evaluation (planned)
+## Step 4: Piece-square tables, repetition awareness, safer timing (in progress)
 
-**Plan:** Reward pieces for good placement (knights toward the centre, rooks on open files, king safe), plus a small mobility term. In Chess960 the back rank is shuffled, so tables must not assume standard starting squares.
+**What changed:**
+- **Piece-square tables** built from simple formulas at import time (centrality for knights, bishops and queen; advancement for pawns; 7th-rank bonus for rooks). Black uses the mirrored white table, and nothing assumes standard back-rank squares, so Chess960 is fine.
+- **King tables:** middlegame (stay on the back rank, off the centre files) and endgame (walk to the centre), blended by how much non-pawn material is left.
+- **Bishop pair** bonus of 30.
+- **Repetition awareness:** `outcome()` only reports fivefold repetition, but the arena draws at threefold. The search now treats a repeated position as a draw, with a contempt of 20 so a draw ranks slightly below an equal position.
+- **Timing:** search stops at 50% of the limit (was 60%), and any move taking over 80% of the limit prints a `SLOW MOVE` line with the position.
+- **DEBUG flag** prints depth reached and nodes per second after each move.
 
-**Target problem:** the repetition draws.
+**Target problems:** repetition draws (issues 5 and 7), plus rare timeouts (issue 4).
+
+**Sanity checks done before testing:** evaluation is colour-symmetric, 6 test games against random play produced only legal moves with a worst move time of 0.128 s, and the bot converts K+Q vs K without repeating.
+
+**To record after testing:** scores vs Level 1 and 2 (20 games each), draw count, timeouts, any `SLOW MOVE` lines, depth and nodes per second from a DEBUG game, and Stockfish 1320 (10 games).
 
 ---
 
@@ -133,7 +177,9 @@ One entry per technique: what we changed, what the numbers said, what went well,
 | # | Issue | Seen in | Planned fix | Status |
 |---|---|---|---|---|
 | 1 | Repetition draws in equal or better positions | Level 1 and 2, every run | Piece-square tables, mobility (Step 4); possibly avoid repetition when ahead | open |
-| 2 | Occasional tactical loss (horizon effect) | Level 2, position #543 | Quiescence search (Step 3) | open |
+| 2 | Occasional tactical loss (horizon effect) | Level 2, position #543 | Quiescence search (Step 3) | added; no tactical losses in 40 games, needs more data |
 | 3 | Time margin is conservative (about 0.15 s used of 0.25 s) | all runs | Re-tune after Step 3 and test on slower hardware | open |
-| 4 | Timeouts | Step 1 | Clock check every 32 nodes, 60% cutoff | **fixed** |
-| 5 | Material-only eval, so no preference among quiet moves | Step 1 | Step 4 | open |
+| 4 | Timeouts | Step 1; again 2 in about 100 games (SF1500 game 9, L2 game 1) | 32-node clock check; cutoff lowered to 50% and slow-move logging added (Step 4) | mitigated, watching |
+| 5 | Material-only eval, so no preference among quiet moves | Step 1 | Step 4 | in progress |
+| 6 | `board.outcome()` is called at every node and python-chess scans the whole move history each time, so nodes may get slower as the game gets longer | suspected from the long-game timeout | Measure nodes per second early vs late in a game (DEBUG flag); consider a cheaper game-over check, kept variant-safe | open |
+| 7 | Search does not know threefold repetition is a draw: `outcome()` only reports fivefold | all runs with many repetition draws | Treat a repeated position as a draw inside the search, with a small contempt value (Step 4) | in progress |
