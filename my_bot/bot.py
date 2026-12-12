@@ -72,7 +72,7 @@ def negamax(board, depth, alpha, beta, ply):
         return MATE - ply if outcome.winner == board.turn else -MATE + ply
 
     if depth == 0:
-        return evaluate(board)
+      return quiesce(board, alpha, beta, ply)
 
     best = -MATE
     for move in ordered_moves(board):
@@ -86,6 +86,45 @@ def negamax(board, depth, alpha, beta, ply):
         if alpha >= beta:
             break
     return best
+
+def quiesce(board, alpha, beta, ply):
+    global _nodes
+    _nodes += 1
+    if _nodes & 31 == 0 and time.perf_counter() > _deadline:
+        raise OutOfTime
+
+    outcome = board.outcome()
+    if outcome is not None:
+        if outcome.winner is None:
+            return 0
+        return MATE - ply if outcome.winner == board.turn else -MATE + ply
+
+    if board.is_check():
+        best = -MATE + ply                  # no standing pat while in check
+        moves = ordered_moves(board)        # must consider every evasion
+    else:
+        best = evaluate(board)              # "stand pat": we may decline to capture
+        if best >= beta:
+            return best
+        if best > alpha:
+            alpha = best
+        moves = [m for m in ordered_moves(board)
+                 if board.is_capture(m) or m.promotion]
+
+    for move in moves:
+        board.push(move)
+        score = -quiesce(board, -beta, -alpha, ply + 1)
+        board.pop()
+        if score > best:
+            best = score
+        if best > alpha:
+            alpha = best
+        if alpha >= beta:
+            break
+    return best
+
+
+
 
 
 def get_move(board: chess.Board, time_limit: float) -> chess.Move:
