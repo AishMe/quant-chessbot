@@ -10,7 +10,7 @@ BISHOP_PAIR = 30
 CONTEMPT = 20          # a draw counts as slightly worse than an equal position
 DELTA = 200            # quiescence: skip captures that cannot get back to alpha
 MAX_PLY = 128
-DEBUG = True          # True: print depth and nodes/second after every move
+DEBUG = False          # True: print depth and nodes/second after every move
 
 
 # ------------------------------------------------- piece-square tables (built
