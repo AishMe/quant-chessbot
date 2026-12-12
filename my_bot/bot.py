@@ -10,11 +10,20 @@ BISHOP_PAIR = 30
 CONTEMPT = 20          # a draw counts as slightly worse than an equal position
 DELTA = 200            # quiescence: skip captures that cannot get back to alpha
 MAX_PLY = 128
-DEBUG = False          # True: print depth and nodes/second after every move
+DEBUG = True          # True: print depth and nodes/second after every move
 
 
 # ------------------------------------------------- piece-square tables (built
 # from simple formulas at import time, so every number can be explained)
+
+import gc
+gc.disable()                 # no GC pauses mid-search (SLOW MOVE stalls)
+
+USE_TT, USE_NULL, USE_LMR = True, True, True
+TT = {}                      # key -> (depth, score, flag, best_move)
+TT_MAX = 100_000             # cleared when full (keeps memory well under 256 MB)
+EXACT, LOWER, UPPER = 0, 1, 2
+
 def _build_tables():
     adv = [0, 0, 5, 10, 20, 35, 60, 0]               # pawn bonus by rank
     centre_file = [-5, 0, 5, 10, 10, 5, 0, -5]       # pawn bonus by file (ranks 3-5)
@@ -233,14 +242,12 @@ def quiesce(board, alpha, beta, ply):
     return best
 
 
-def negamax(board, depth, alpha, beta, ply):
+def negamax(board, depth, alpha, beta, ply, allow_null=True):
     global _nodes
     _nodes += 1
     if _nodes & 31 == 0 and time.perf_counter() > _deadline:
         raise OutOfTime
 
-    # The arena draws at threefold repetition, so treat any repeat as a draw.
-    # (A repetition needs 4+ reversible plies, which keeps this check cheap.)
     if board.halfmove_clock >= 4 and board.is_repetition(2):
         return draw_score(ply)
 
@@ -251,24 +258,74 @@ def negamax(board, depth, alpha, beta, ply):
     if score is not None:
         return score
 
+    alpha0 = alpha
+    tt_move = None
+    key = None
+    use_tt = USE_TT and _FAST
+    if use_tt:
+        key = board._transposition_key()
+        e = TT.get(key)
+        if e is not None:
+            e_depth, e_score, e_flag, tt_move = e
+            if e_depth >= depth:
+                if e_flag == EXACT:
+                    return e_score
+                if e_flag == LOWER and e_score >= beta:
+                    return e_score
+                if e_flag == UPPER and e_score <= alpha:
+                    return e_score
+
+    in_check = board.is_check()
+
+    # Null move: if passing still beats beta, this node is too good for the opponent.
+    if (USE_NULL and _FAST and allow_null and depth >= 3 and not in_check
+            and beta < MATE - 200
+            and board.occupied_co[board.turn] & ~(board.pawns | board.kings)):
+        board.push(chess.Move.null())
+        s = -negamax(board, depth - 3, -beta, -beta + 1, ply + 1, False)
+        board.pop()
+        if s >= beta:
+            return beta
+
+    ordered = order_moves(board, moves, ply)
+    if tt_move is not None and tt_move in ordered:
+        ordered.remove(tt_move)
+        ordered.insert(0, tt_move)
+
     their = board.occupied_co[not board.turn]
     best = -MATE
-    for move in order_moves(board, moves, ply):
+    best_move = None
+    for i, move in enumerate(ordered):
         quiet = not (their & (1 << move.to_square)) and not move.promotion
         board.push(move)
-        score = -negamax(board, depth - 1, -beta, -alpha, ply + 1)
+        reduce = USE_LMR and _FAST and i >= 4 and depth >= 3 and quiet and not in_check
+        if reduce and board.is_check():      # never reduce a checking move
+            reduce = False
+        if reduce:
+            score = -negamax(board, depth - 2, -alpha - 1, -alpha, ply + 1)
+            if score > alpha:                # looked better than expected: full re-search
+                score = -negamax(board, depth - 1, -beta, -alpha, ply + 1)
+        else:
+            score = -negamax(board, depth - 1, -beta, -alpha, ply + 1)
         board.pop()
         if score > best:
-            best = score
+            best, best_move = score, move
         if best > alpha:
             alpha = best
         if alpha >= beta:
-            if quiet and ply < MAX_PLY:      # remember it as a killer move
+            if quiet and ply < MAX_PLY:
                 k = KILLERS[ply]
                 if k[0] != move:
                     k[1] = k[0]
                     k[0] = move
             break
+
+    # Only reached if the search was NOT interrupted (OutOfTime skips this).
+    if use_tt and abs(best) < MATE - 200:    # never cache mate scores
+        flag = UPPER if best <= alpha0 else (LOWER if best >= beta else EXACT)
+        if len(TT) >= TT_MAX:
+            TT.clear()
+        TT[key] = (depth, best, flag, best_move if flag != UPPER else None)
     return best
 
 
