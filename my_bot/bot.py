@@ -44,13 +44,27 @@ def evaluate(board: chess.Board) -> int:
     return score
 
 
+def move_score(board: chess.Board, move: chess.Move) -> int:
+    """Higher = search earlier. MVV-LVA for captures, then promotions."""
+    if board.is_capture(move):
+        victim = board.piece_type_at(move.to_square) or chess.PAWN  # en passant
+        attacker = board.piece_type_at(move.from_square)
+        return 10_000 + 10 * VALUES[victim] - VALUES[attacker]
+    if move.promotion:
+        return 9_000 + VALUES[move.promotion]
+    return 0
+
+
+def ordered_moves(board: chess.Board):
+    return sorted(board.legal_moves, key=lambda m: move_score(board, m), reverse=True)
+
+
 def negamax(board, depth, alpha, beta, ply):
     global _nodes
     _nodes += 1
-    if _nodes & 255 == 0 and time.perf_counter() > _deadline:
+    if _nodes & 31 == 0 and time.perf_counter() > _deadline:
         raise OutOfTime
 
-    # Variant-agnostic game-over handling: ask the board, don't hard-code rules.
     outcome = board.outcome()
     if outcome is not None:
         if outcome.winner is None:
@@ -61,7 +75,7 @@ def negamax(board, depth, alpha, beta, ply):
         return evaluate(board)
 
     best = -MATE
-    for move in board.legal_moves:
+    for move in ordered_moves(board):
         board.push(move)
         score = -negamax(board, depth - 1, -beta, -alpha, ply + 1)
         board.pop()
@@ -70,16 +84,16 @@ def negamax(board, depth, alpha, beta, ply):
         if best > alpha:
             alpha = best
         if alpha >= beta:
-            break  # opponent would never allow this line
+            break
     return best
 
 
 def get_move(board: chess.Board, time_limit: float) -> chess.Move:
     global _deadline, _nodes
-    _deadline = time.perf_counter() + time_limit * 0.7   # safety margin
+    _deadline = time.perf_counter() + time_limit * 0.6   # generous safety margin
     _nodes = 0
 
-    moves = list(board.legal_moves)
+    moves = ordered_moves(board)
     best_move = moves[0]            # always have a legal fallback
 
     try:
@@ -87,19 +101,20 @@ def get_move(board: chess.Board, time_limit: float) -> chess.Move:
             alpha, beta = -MATE, MATE
             depth_best, depth_score = None, -MATE - 1
             for move in moves:
+                if time.perf_counter() > _deadline:
+                    raise OutOfTime
                 board.push(move)
                 score = -negamax(board, depth - 1, -beta, -alpha, 1)
                 board.pop()
                 if score > depth_score:
                     depth_score, depth_best = score, move
                 alpha = max(alpha, score)
-            best_move = depth_best  # only reached if the depth finished
-            # search the best move first next iteration (free move ordering)
+            best_move = depth_best
             moves.remove(best_move)
-            moves.insert(0, best_move)
+            moves.insert(0, best_move)   # best move first next iteration
             if depth_score >= MATE - 100:
-                break               # forced mate found
+                break
     except OutOfTime:
-        pass  # unfinished depth is discarded; keep best_move from the last full one
+        pass
 
     return best_move
