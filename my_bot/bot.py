@@ -8,8 +8,9 @@ PHASE = {chess.PAWN: 0, chess.KNIGHT: 1, chess.BISHOP: 1, chess.ROOK: 2, chess.Q
 MATE = 100_000
 BISHOP_PAIR = 30
 CONTEMPT = 20          # a draw counts as slightly worse than an equal position
-TIME_FRACTION = 0.5    # use at most this share of time_limit
-DEBUG = True        # True: print depth and nodes/second after every move
+DELTA = 200            # quiescence: skip captures that cannot get back to alpha
+MAX_PLY = 128
+DEBUG = False          # True: print depth and nodes/second after every move
 
 
 # ------------------------------------------------- piece-square tables (built
@@ -54,6 +55,8 @@ def _build_tables():
 
 PST, KING_MG, KING_EG = _build_tables()
 
+KILLERS = [[None, None] for _ in range(MAX_PLY)]   # quiet moves that caused cutoffs
+
 
 class OutOfTime(Exception):
     pass
@@ -61,6 +64,12 @@ class OutOfTime(Exception):
 
 _deadline = 0.0
 _nodes = 0
+_FAST = True     # True only for plain chess.Board; any variant takes the slow, safe path
+
+
+def _budget(time_limit: float) -> float:
+    """Seconds we allow ourselves: keep at least 30% or 125 ms spare, whichever is larger."""
+    return max(0.02, min(0.7 * time_limit, time_limit - 0.125))
 
 
 def evaluate(board: chess.Board) -> int:
@@ -99,19 +108,73 @@ def draw_score(ply: int) -> int:
     return -CONTEMPT if ply % 2 == 0 else CONTEMPT
 
 
-def move_score(board: chess.Board, move: chess.Move) -> int:
-    """Higher = search earlier. MVV-LVA for captures, then promotions."""
-    if board.is_capture(move):
-        victim = board.piece_type_at(move.to_square) or chess.PAWN  # en passant
-        attacker = board.piece_type_at(move.from_square)
-        return 10_000 + 10 * VALUES[victim] - VALUES[attacker]
-    if move.promotion:
-        return 9_000 + VALUES[move.promotion]
-    return 0
+def _probe(board, ply):
+    """Is the game over here? Returns (score, moves). score is None if play continues.
+
+    Plain chess uses cheap checks (no legal moves = mate or stalemate). Any variant
+    goes through board.outcome(), so whatever the rules say is what we believe."""
+    if _FAST:
+        moves = list(board.legal_moves)
+        if not moves:
+            return ((-MATE + ply) if board.is_check() else draw_score(ply)), moves
+        if board.is_insufficient_material():
+            return draw_score(ply), moves
+    else:
+        outcome = board.outcome()
+        if outcome is not None:
+            if outcome.winner is None:
+                return draw_score(ply), None
+            return ((MATE - ply) if outcome.winner == board.turn else (-MATE + ply)), None
+        moves = list(board.legal_moves)
+    if board.halfmove_clock >= 100:      # 50-move rule
+        return draw_score(ply), moves
+    return None, moves
 
 
-def ordered_moves(board: chess.Board):
-    return sorted(board.legal_moves, key=lambda m: move_score(board, m), reverse=True)
+def order_moves(board, moves, ply):
+    """Best-first: captures (MVV-LVA), promotions, killer moves, then the rest."""
+    their = board.occupied_co[not board.turn]
+    if ply < MAX_PLY:
+        k0, k1 = KILLERS[ply]
+    else:
+        k0 = k1 = None
+    scored = []
+    for i, m in enumerate(moves):
+        to = m.to_square
+        if their & (1 << to):
+            s = 10_000 + 10 * VALUES[board.piece_type_at(to)] - VALUES[board.piece_type_at(m.from_square)]
+        elif m.promotion:
+            s = 9_000 + VALUES[m.promotion]
+        elif m == k0:
+            s = 8_000
+        elif m == k1:
+            s = 7_000
+        else:
+            s = 0
+        scored.append((-s, i, m))
+    scored.sort()
+    return [t[2] for t in scored]
+
+
+def noisy_moves(board, moves, need):
+    """Captures and queen promotions worth a look in quiescence, best first.
+    need = how much more than the static score we must gain to reach alpha."""
+    their = board.occupied_co[not board.turn]
+    scored = []
+    for i, m in enumerate(moves):
+        to = m.to_square
+        if their & (1 << to):
+            victim = VALUES[board.piece_type_at(to)]
+            if victim + DELTA < need:
+                continue                      # even winning this piece would not help
+            s = 10 * victim - VALUES[board.piece_type_at(m.from_square)]
+        elif m.promotion == chess.QUEEN:
+            s = 900
+        else:
+            continue
+        scored.append((-s, i, m))
+    scored.sort()
+    return [t[2] for t in scored]
 
 
 def quiesce(board, alpha, beta, ply):
@@ -120,25 +183,44 @@ def quiesce(board, alpha, beta, ply):
     if _nodes & 31 == 0 and time.perf_counter() > _deadline:
         raise OutOfTime
 
-    outcome = board.outcome()
-    if outcome is not None:
-        if outcome.winner is None:
+    if _FAST:
+        # Plain chess: do not generate every legal move just to look at the captures.
+        if board.halfmove_clock >= 100 or board.is_insufficient_material():
             return draw_score(ply)
-        return MATE - ply if outcome.winner == board.turn else -MATE + ply
-
-    if board.is_check():
-        best = -MATE + ply                   # no standing pat while in check
-        moves = ordered_moves(board)
+        if board.is_check():
+            moves = list(board.legal_moves)
+            if not moves:
+                return -MATE + ply           # checkmate
+            best = -MATE + ply               # no standing pat while in check
+            cand = order_moves(board, moves, ply)
+        else:
+            stand = evaluate(board)          # stand pat: we may decline to capture
+            if stand >= beta:
+                return stand
+            need = alpha - stand
+            if stand > alpha:
+                alpha = stand
+            best = stand
+            cand = noisy_moves(board, list(board.generate_legal_captures()), need)
     else:
-        best = evaluate(board)               # stand pat: we may decline to capture
-        if best >= beta:
-            return best
-        if best > alpha:
-            alpha = best
-        moves = [m for m in ordered_moves(board)
-                 if board.is_capture(m) or m.promotion]
+        # Any variant: ask the board for everything, so its own rules decide.
+        score, moves = _probe(board, ply)
+        if score is not None:
+            return score
+        if board.is_check():
+            best = -MATE + ply
+            cand = order_moves(board, moves, ply)
+        else:
+            stand = evaluate(board)
+            if stand >= beta:
+                return stand
+            need = alpha - stand
+            if stand > alpha:
+                alpha = stand
+            best = stand
+            cand = noisy_moves(board, moves, need)
 
-    for move in moves:
+    for move in cand:
         board.push(move)
         score = -quiesce(board, -beta, -alpha, ply + 1)
         board.pop()
@@ -157,23 +239,22 @@ def negamax(board, depth, alpha, beta, ply):
     if _nodes & 31 == 0 and time.perf_counter() > _deadline:
         raise OutOfTime
 
-    outcome = board.outcome()
-    if outcome is not None:
-        if outcome.winner is None:
-            return draw_score(ply)
-        return MATE - ply if outcome.winner == board.turn else -MATE + ply
-
-    # outcome() only reports FIVEfold repetition, but the arena draws at threefold.
-    # Treat any repeated position as a draw so we avoid repeating when ahead
-    # and can steer for it when behind. (A repetition needs 4+ reversible plies.)
+    # The arena draws at threefold repetition, so treat any repeat as a draw.
+    # (A repetition needs 4+ reversible plies, which keeps this check cheap.)
     if board.halfmove_clock >= 4 and board.is_repetition(2):
         return draw_score(ply)
 
-    if depth == 0:
+    if depth <= 0:
         return quiesce(board, alpha, beta, ply)
 
+    score, moves = _probe(board, ply)
+    if score is not None:
+        return score
+
+    their = board.occupied_co[not board.turn]
     best = -MATE
-    for move in ordered_moves(board):
+    for move in order_moves(board, moves, ply):
+        quiet = not (their & (1 << move.to_square)) and not move.promotion
         board.push(move)
         score = -negamax(board, depth - 1, -beta, -alpha, ply + 1)
         board.pop()
@@ -182,20 +263,33 @@ def negamax(board, depth, alpha, beta, ply):
         if best > alpha:
             alpha = best
         if alpha >= beta:
+            if quiet and ply < MAX_PLY:      # remember it as a killer move
+                k = KILLERS[ply]
+                if k[0] != move:
+                    k[1] = k[0]
+                    k[0] = move
             break
     return best
 
 
 def get_move(board: chess.Board, time_limit: float) -> chess.Move:
-    global _deadline, _nodes
+    global _deadline, _nodes, _FAST
     start = time.perf_counter()
-    _deadline = start + time_limit * TIME_FRACTION
+    _deadline = start + _budget(time_limit)
     _nodes = 0
+    _FAST = type(board) is chess.Board
+    for k in KILLERS:
+        k[0] = k[1] = None
     root_fen = board.fen()           # the board is left dirty if we run out of time
 
-    moves = ordered_moves(board)
+    moves = list(board.legal_moves)
+    if len(moves) == 1:
+        return moves[0]              # forced move: nothing to think about
+    moves = order_moves(board, moves, 0)
     best_move = moves[0]             # always have a legal fallback
     reached = 0
+    partial = False
+    depth_best = None
 
     try:
         for depth in range(1, 64):
@@ -217,11 +311,16 @@ def get_move(board: chess.Board, time_limit: float) -> chess.Move:
             if depth_score >= MATE - 100:
                 break
     except OutOfTime:
-        pass
+        # A half-finished depth still proved something: its best finished move
+        # was compared fairly against the earlier ones at the same depth.
+        if depth_best is not None:
+            best_move = depth_best
+            partial = True
 
     elapsed = time.perf_counter() - start
     if DEBUG:
-        print(f"depth={reached} nodes={_nodes} nps={int(_nodes / max(elapsed, 1e-9))} t={elapsed:.3f}s")
+        print(f"depth={reached}{'+' if partial else ''} nodes={_nodes} "
+              f"nps={int(_nodes / max(elapsed, 1e-9))} t={elapsed:.3f}s fast={_FAST}")
     if elapsed > time_limit * 0.8:
         print(f"SLOW MOVE {elapsed:.3f}s of {time_limit}s, nodes={_nodes}, fen={root_fen}")
     return best_move
